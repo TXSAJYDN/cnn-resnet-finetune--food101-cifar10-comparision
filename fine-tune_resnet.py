@@ -10,6 +10,7 @@ from PIL import Image
 import importlib
 from models.simple_cnn import SimpleCNN
 from torch.optim.lr_scheduler import SequentialLR, LinearLR
+from trainer import train_one_epoch, evaluate, _get_writer
 
 
 def build_dataloaders(args):
@@ -100,63 +101,6 @@ def build_dataloaders(args):
     val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
     return train_loader, val_loader, num_classes
 
-
-def train_one_epoch(model, loader, criterion, optimizer, device, scaler=None):
-    model.train()
-    total_loss = 0.0
-    total = 0
-    correct = 0
-    total_batches = len(loader)
-    log_interval = getattr(train_one_epoch, "_log_interval", 0)
-    current_epoch = getattr(train_one_epoch, "_current_epoch", 0)
-    for i, (images, targets) in enumerate(loader):
-        images = images.to(device, non_blocking=True)
-        targets = targets.to(device, non_blocking=True)
-        optimizer.zero_grad(set_to_none=True)
-        if scaler is not None:
-            with torch.amp.autocast("cuda"):
-                outputs = model(images)
-                loss = criterion(outputs, targets)
-            loss_value = float(loss.detach().item())
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            outputs = model(images)
-            loss = criterion(outputs, targets)
-            loss_value = float(loss.detach().item())
-            loss.backward()
-            optimizer.step()
-        total_loss += loss_value * images.size(0)
-        _, preds = outputs.max(1)
-        total += targets.size(0)
-        correct += preds.eq(targets).sum().item()
-        if log_interval and ((i + 1) % log_interval == 0 or (i + 1) == total_batches):
-            pct = (i + 1) * 100.0 / total_batches
-            print(f"epoch={current_epoch} step={i+1}/{total_batches} ({pct:.1f}%) loss={loss_value:.4f}", flush=True)
-    avg_loss = total_loss / total
-    acc = correct / total
-    return avg_loss, acc
-
-
-@torch.no_grad()
-def evaluate(model, loader, criterion, device):
-    model.eval()
-    total_loss = 0.0
-    total = 0
-    correct = 0
-    for images, targets in loader:
-        images = images.to(device, non_blocking=True)
-        targets = targets.to(device, non_blocking=True)
-        outputs = model(images)
-        loss = criterion(outputs, targets)
-        total_loss += loss.detach().item() * images.size(0)
-        _, preds = outputs.max(1)
-        total += targets.size(0)
-        correct += preds.eq(targets).sum().item()
-    avg_loss = total_loss / total
-    acc = correct / total
-    return avg_loss, acc
 
 
 @torch.no_grad()
@@ -294,6 +238,8 @@ def main():
     start_epoch = 0
     use_amp = args.amp and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
+    tag = f"{args.arch}_{args.dataset.lower()}"
+    writer = _get_writer(args.save_dir, tag)
     if args.test_only and not args.resume:
         tag = f"{args.arch}_{args.dataset.lower()}"
         default_best = os.path.join(args.save_dir, f"best_{tag}.pt")
@@ -380,14 +326,15 @@ def main():
             scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
         for epoch in range(1, args.epochs + 1):
             current_epoch = start_epoch + epoch
-            train_one_epoch._log_interval = args.log_interval
-            train_one_epoch._current_epoch = current_epoch
-            train_one_epoch._accumulate_steps = max(1, args.accumulate_steps)
-            train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer, device, scaler if use_amp else None)
-            val_loss, val_acc = evaluate(model, val_loader, criterion, device)
+            train_loss, train_acc = train_one_epoch(
+                model, train_loader, criterion, optimizer, device,
+                scaler=scaler if use_amp else None,
+                accumulate_steps=max(1, args.accumulate_steps),
+                epoch=current_epoch, log_interval=args.log_interval, writer=writer)
+            val_loss, val_acc = evaluate(model, val_loader, criterion, device,
+                                         epoch=current_epoch, writer=writer)
             scheduler.step()
             print(f"epoch={current_epoch} train_loss={train_loss:.4f} train_acc={train_acc:.4f} val_loss={val_loss:.4f} val_acc={val_acc:.4f}")
-            tag = f"{args.arch}_{args.dataset.lower()}"
             ckpt_path = os.path.join(args.save_dir, f"checkpoint_{tag}.pt")
             torch.save({
                 "model_state": model.state_dict(),
@@ -400,10 +347,11 @@ def main():
                 best_path = os.path.join(args.save_dir, f"best_{tag}.pt")
                 torch.save({"model_state": model.state_dict(), "num_classes": num_classes}, best_path)
                 print(f"saved={best_path} best_acc={best_acc:.4f}")
-        tag = f"{args.arch}_{args.dataset.lower()}"
         final_path = os.path.join(args.save_dir, f"last_{tag}.pt")
         torch.save({"model_state": model.state_dict(), "num_classes": num_classes}, final_path)
         print(f"saved={final_path} done")
+        if writer is not None:
+            writer.close()
         return
     if args.freeze_epochs > 0:
         for n, p in model.named_parameters():
@@ -416,14 +364,15 @@ def main():
             scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.freeze_epochs))
         for epoch in range(1, args.freeze_epochs + 1):
             current_epoch = epoch
-            train_one_epoch._log_interval = args.log_interval
-            train_one_epoch._current_epoch = current_epoch
-            train_one_epoch._accumulate_steps = max(1, args.accumulate_steps)
-            train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer, device, scaler if use_amp else None)
-            val_loss, val_acc = evaluate(model, val_loader, criterion, device)
+            train_loss, train_acc = train_one_epoch(
+                model, train_loader, criterion, optimizer, device,
+                scaler=scaler if use_amp else None,
+                accumulate_steps=max(1, args.accumulate_steps),
+                epoch=current_epoch, log_interval=args.log_interval, writer=writer)
+            val_loss, val_acc = evaluate(model, val_loader, criterion, device,
+                                         epoch=current_epoch, writer=writer)
             scheduler.step()
             print(f"epoch={current_epoch} train_loss={train_loss:.4f} train_acc={train_acc:.4f} val_loss={val_loss:.4f} val_acc={val_acc:.4f}")
-            tag = f"{args.arch}_{args.dataset.lower()}"
             ckpt_path = os.path.join(args.save_dir, f"checkpoint_{tag}.pt")
             torch.save({
                 "model_state": model.state_dict(),
@@ -456,14 +405,15 @@ def main():
             scheduler = main_sched
     for epoch in range(1, args.epochs + 1):
         current_epoch = args.freeze_epochs + epoch
-        train_one_epoch._log_interval = args.log_interval
-        train_one_epoch._current_epoch = current_epoch
-        train_one_epoch._accumulate_steps = max(1, args.accumulate_steps)
-        train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer, device, scaler if use_amp else None)
-        val_loss, val_acc = evaluate(model, val_loader, criterion, device)
+        train_loss, train_acc = train_one_epoch(
+            model, train_loader, criterion, optimizer, device,
+            scaler=scaler if use_amp else None,
+            accumulate_steps=max(1, args.accumulate_steps),
+            epoch=current_epoch, log_interval=args.log_interval, writer=writer)
+        val_loss, val_acc = evaluate(model, val_loader, criterion, device,
+                                     epoch=current_epoch, writer=writer)
         scheduler.step()
         print(f"epoch={current_epoch} train_loss={train_loss:.4f} train_acc={train_acc:.4f} val_loss={val_loss:.4f} val_acc={val_acc:.4f}")
-        tag = f"{args.arch}_{args.dataset.lower()}"
         ckpt_path = os.path.join(args.save_dir, f"checkpoint_{tag}.pt")
         torch.save({
             "model_state": model.state_dict(),
@@ -476,10 +426,11 @@ def main():
             best_path = os.path.join(args.save_dir, f"best_{tag}.pt")
             torch.save({"model_state": model.state_dict(), "num_classes": num_classes}, best_path)
             print(f"saved={best_path} best_acc={best_acc:.4f}")
-    tag = f"{args.arch}_{args.dataset.lower()}"
     final_path = os.path.join(args.save_dir, f"last_{tag}.pt")
     torch.save({"model_state": model.state_dict(), "num_classes": num_classes}, final_path)
     print(f"saved={final_path} done")
+    if writer is not None:
+        writer.close()
 
 
 if __name__ == "__main__":

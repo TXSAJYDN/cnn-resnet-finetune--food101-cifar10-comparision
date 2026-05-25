@@ -8,53 +8,7 @@ import torch.optim as optim
 from models.simple_cnn import SimpleCNN
 from torch.utils.data import DataLoader, random_split, TensorDataset
 from PIL import Image
-import os
-@torch.no_grad()
-def evaluate(model, loader, criterion, device):
-    model.eval()
-    total_loss = 0.0
-    total = 0
-    correct = 0
-    for images, targets in loader:
-        images = images.to(device, non_blocking=True)
-        targets = targets.to(device, non_blocking=True)
-        outputs = model(images)
-        loss = criterion(outputs, targets)
-        total_loss += loss.detach().item() * images.size(0)
-        _, preds = outputs.max(1)
-        total += targets.size(0)
-        correct += preds.eq(targets).sum().item()
-    avg_loss = total_loss / total
-    acc = correct / total
-    return avg_loss, acc
-def train_one_epoch(model, loader, criterion, optimizer, device, scaler=None):
-    model.train()
-    total_loss = 0.0
-    total = 0
-    correct = 0
-    for images, targets in loader:
-        images = images.to(device, non_blocking=True)
-        targets = targets.to(device, non_blocking=True)
-        optimizer.zero_grad(set_to_none=True)
-        if scaler is not None:
-            with torch.amp.autocast("cuda"):
-                outputs = model(images)
-                loss = criterion(outputs, targets)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            outputs = model(images)
-            loss = criterion(outputs, targets)
-            loss.backward()
-            optimizer.step()
-        total_loss += loss.detach().item() * images.size(0)
-        _, preds = outputs.max(1)
-        total += targets.size(0)
-        correct += preds.eq(targets).sum().item()
-    avg_loss = total_loss / total
-    acc = correct / total
-    return avg_loss, acc
+from trainer import train_one_epoch, evaluate, _get_writer
 @torch.no_grad()
 def predict_files(model, files, classes, dataset, img_size, device, topk=5):
     try:
@@ -212,6 +166,7 @@ def main():
     best_acc = 0.0
     os.makedirs(args.save_dir, exist_ok=True)
     start_epoch = 0
+    writer = _get_writer(args.save_dir, "simple_cnn_cifar10")
     if args.test_only and not args.resume:
         default_best = os.path.join(args.save_dir, "best_model_simple_cnn.pt")
         if os.path.exists(default_best):
@@ -272,8 +227,12 @@ def main():
         return
     for epoch in range(1, args.epochs + 1):
         current_epoch = start_epoch + epoch
-        train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer, device, scaler if use_amp else None)
-        val_loss, val_acc = evaluate(model, val_loader, criterion, device)
+        train_loss, train_acc = train_one_epoch(
+            model, train_loader, criterion, optimizer, device,
+            scaler=scaler if use_amp else None,
+            epoch=current_epoch, writer=writer)
+        val_loss, val_acc = evaluate(model, val_loader, criterion, device,
+                                     epoch=current_epoch, writer=writer)
         scheduler.step()
         print(f"epoch={current_epoch} train_loss={train_loss:.4f} train_acc={train_acc:.4f} val_loss={val_loss:.4f} val_acc={val_acc:.4f}")
         ckpt_path = os.path.join(args.save_dir, "checkpoint_simple_cnn.pt")
@@ -293,6 +252,8 @@ def main():
     final_path = os.path.join(args.save_dir, "last_model_simple_cnn.pt")
     torch.save({"model_state": model.state_dict(), "num_classes": num_classes}, final_path)
     print(f"saved={final_path} done")
+    if writer is not None:
+        writer.close()
 
 
 if __name__ == "__main__":

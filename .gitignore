@@ -19,10 +19,23 @@ build/
 data/
 !data/README.md
 
+# 模型权重（太大，不上传）
 outputs/*.pt
+outputs/*.onnx
+outputs/*.onnx.data
 outputs/*.log
 
+# TensorBoard 日志
+outputs/runs/
+
+# 临时文件
+outputs/*.jpg
+
+# 保留可视化图片和实验对比
 !outputs/compare_results.csv
 !outputs/compare_bar_acc.png
 !outputs/compare_bar_loss.png
 !outputs/train_curves_food101.png
+!outputs/confusion_matrix.png
+!outputs/per_class_accuracy.png
+!outputs/gradcam.png
